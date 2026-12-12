@@ -201,18 +201,23 @@ jobs:
           path: |
             GalAnonim/Resources/galanonim.db.enc
             GalAnonim/Resources/galanonim.db.enc.stamp
-          key: seed-enc-v1-${{ hashFiles('GalAnonim/Database/WordListDatabaseBuilder.cs', 'GalAnonim/Database/SurnameLemmaImporter.cs', 'GalAnonim/Database/WordListRowsImporter.cs', 'Tools/DbImporter/Program.cs') }}
+          key: seed-enc-v2-${{ hashFiles('GalAnonim/Database/WordListDatabaseBuilder.cs', 'GalAnonim/Database/SurnameLemmaImporter.cs', 'GalAnonim/Database/WordListRowsImporter.cs', 'Tools/DbImporter/Program.cs') }}
           restore-keys: |
-            seed-enc-v1-
+            seed-enc-v2-
 
       - name: 2.2. Budowa zaszyfrowanego seeda slownika (Resources/galanonim.db.enc)
         shell: pwsh
         env:
           GAL_WORDLIST_KEY: ${{ secrets.GAL_WORDLIST_KEY }}
           GAL_TOKEN_STANDARD: ${{ secrets.GAL_TOKEN_STANDARD }}
+          IS_RELEASE: ${{ github.event.inputs.create_release == 'true' || github.event.inputs.create_release == true || github.event.client_payload.create_release == 'true' || github.event.client_payload.create_release == true }}
         run: |
           dotnet run --project Tools/DbImporter -c Release -- build-seed GalAnonim/Resources/galanonim.db.enc
           if ($LASTEXITCODE -ne 0) {
+            if ($env:IS_RELEASE -eq 'true') {
+              Write-Error "FATAL: Cannot build official release with fallback CI seed! Refresh GAL_TOKEN_STANDARD secret."
+              exit 1
+            }
             Write-Host "::warning::Seed download from api.galanonim.pl failed (expired GAL_TOKEN_STANDARD) - building encrypted fallback CI seed..."
             $tmpDir = Join-Path $env:RUNNER_TEMP "fallback_seed"
             New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
@@ -221,6 +226,8 @@ jobs:
             $srcRows = if (Test-Path "GalAnonim.Tests\Fixtures\exported_rows_wordlist.csv") { "GalAnonim.Tests\Fixtures\exported_rows_wordlist.csv" } else { "GalAnonim\Tests\Fixtures\exported_rows_wordlist.csv" }
             Copy-Item $srcRows "$tmpDir\rows.csv" -Force
             dotnet run --project Tools/DbImporter -c Release -- build GalAnonim/Resources/galanonim.db.enc "$tmpDir\forms.csv" "$tmpDir\preps.csv" "$tmpDir\rows.csv"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Set-Content -Path "GalAnonim/Resources/.fallback_seed" -Value "fallback" -Encoding ASCII
           }
 
       - name: 3. Publikacja aplikacji WinForms (Self-Contained .NET 10)
@@ -228,6 +235,8 @@ jobs:
 
       - name: 4. Weryfikacja bazy slow i zasobow (AES-256-GCM)
         shell: powershell
+        env:
+          IS_RELEASE: ${{ github.event.inputs.create_release == 'true' || github.event.inputs.create_release == true || github.event.client_payload.create_release == 'true' || github.event.client_payload.create_release == true }}
         run: |
           $encFile = "GalAnonim\bin\Release\net10.0-windows\win-x64\publish\Resources\galanonim.db.enc"
           $stampFile = "GalAnonim\bin\Release\net10.0-windows\win-x64\publish\Resources\galanonim.db.enc.stamp"
@@ -248,6 +257,10 @@ jobs:
                 }
                 if ($bytes.Length -ge 16 -and [System.Text.Encoding]::ASCII.GetString($bytes[0..15]).StartsWith("SQLite format 3")) {
                   Write-Error "Plik $($f.FullName) jest nieszyfrowana baza SQLite!"
+                  exit 1
+                }
+                if ($env:IS_RELEASE -eq 'true' -and $f.Length -lt 5MB) {
+                  Write-Error "FATAL: Seed file $($f.FullName) is too small ($($f.Length) bytes < 5 MB) for an official release! Possible fallback CI seed."
                   exit 1
                 }
                 Write-Host "Zasob $($f.Name) ($([math]::Round($f.Length / 1MB, 2)) MB) zweryfikowany: brak czystego tekstu."
@@ -278,11 +291,21 @@ jobs:
       - name: 6. Wyciagniecie wersji aplikacji
         id: extract_version
         shell: powershell
+        env:
+          EXPECTED_TAG: ${{ github.event.client_payload.tag || '' }}
         run: |
           [xml]$csproj = Get-Content "GalAnonim/GalAnonim.csproj"
           $version = ($csproj.Project.PropertyGroup.Version | Out-String).Trim()
           if (-not $version) { $version = "1.0.0" }
           Write-Host "Wersja aplikacji: $version"
+          if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_TAG)) {
+            $expectedVersion = $env:EXPECTED_TAG.Trim().TrimStart('v')
+            if ($version -ne $expectedVersion) {
+              Write-Error "Version mismatch: GalAnonim.csproj has '$version' but dispatch tag expects '$expectedVersion' (tag: '$($env:EXPECTED_TAG)'). Aborting to prevent mismatched release asset."
+              exit 1
+            }
+            Write-Host "Tag consistency verified: $version matches $($env:EXPECTED_TAG)"
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "APP_VERSION=$version"
 
       - name: 7. Pobranie WebView2 Bootstrapper
@@ -306,6 +329,17 @@ jobs:
           Write-Host "Kompilowanie instalatora Inno Setup v$env:APP_VERSION..."
           & "$env:ISCC_PATH" "/dMyAppVersion=$env:APP_VERSION" "Deployment/InnoSetup.iss"
           Get-ChildItem -Path "Deployment/Output" -Filter "*.exe" | Format-Table Name, Length
+
+      - name: 9.1. Czyszczenie tymczasowego fallback seeda przed zapisem cache
+        if: always()
+        shell: powershell
+        run: |
+          if (Test-Path "GalAnonim/Resources/.fallback_seed") {
+            Write-Host "Removing CI fallback seed files so actions/cache never stores the 32KB dummy seed."
+            Remove-Item -Path "GalAnonim/Resources/galanonim.db.enc" -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path "GalAnonim/Resources/galanonim.db.enc.stamp" -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path "GalAnonim/Resources/.fallback_seed" -Force -ErrorAction SilentlyContinue
+          }
 
       - name: 10. Upload instalatora jako artefakt CI/CD
         uses: actions/upload-artifact@v4
